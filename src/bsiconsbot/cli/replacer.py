@@ -16,6 +16,7 @@ import pywikibot
 import pywikibot.pagegenerators
 from jsoncfg.config_classes import ConfigJSONObject
 from jsoncfg.value_mappers import require_list, require_string
+from mwparserfromhell.nodes.extras import Parameter
 from pywikibot.bot import ExistingPageBot, MultipleSitesBot
 from pywikibot.textlib import removeDisabledParts
 from pywikibot_extensions.page import Page
@@ -40,6 +41,8 @@ ROUTEMAP_BSICON = re.compile(
 
 class LocalConfig(TypedDict):
     bs_templates: dict[str, list[str]]
+    quote_template: str
+    overlay_templates: list[str]
     railway_track_templates: list[str]
     routemap_templates: list[str]
     summary_prefix: str
@@ -48,6 +51,9 @@ class LocalConfig(TypedDict):
 class SiteConfig(NamedTuple):
     bs_templates: dict[str, set[pywikibot.Page]]
     file_regex: Pattern[str]
+    quote_template: str
+    quote_templates: frozenset[pywikibot.Page]
+    overlay_templates: frozenset[pywikibot.Page]
     railway_track_templates: set[pywikibot.Page]
     routemap_templates: set[pywikibot.Page]
     summary_prefix: str
@@ -66,6 +72,8 @@ def process_local_config(config: ConfigJSONObject) -> LocalConfig:
     """Process the local config."""
     return LocalConfig(
         bs_templates=config.BS_templates({}),
+        quote_template=config.quote_template("", require_string),
+        overlay_templates=config.overlay_templates([]),
         railway_track_templates=config.railway_track_templates([]),
         routemap_templates=config.routemap_templates([]),
         summary_prefix=config.summary_prefix("", require_string),
@@ -111,7 +119,15 @@ def process_site_config(
     config: ConfigJSONObject,
     site: pywikibot.site.APISite,
 ) -> SiteConfig:
+    quote_template = config.quote_template("", require_string)
     site_config = SiteConfig(
+        quote_template=quote_template,
+        quote_templates=ToTemplatesConfig(site)(
+            [quote_template] if quote_template else []
+        ),
+        overlay_templates=config.overlay_templates(
+            [], ToTemplatesConfig(site)
+        ),
         bs_templates=config.bs_templates(ToBSTemplatesConfig(site)),
         file_regex=re.compile(
             FILE_LINK_REGEX.format("|".join(site.namespaces.FILE)),
@@ -125,6 +141,8 @@ def process_site_config(
     )
     if not (
         site_config.bs_templates
+        or site_config.quote_templates
+        or site_config.overlay_templates
         or site_config.railway_track_templates
         or site_config.routemap_templates
     ):
@@ -281,6 +299,19 @@ class BSiconsReplacer(MultipleSitesBot, ExistingPageBot):
                 self._replace_routemap_files(tpl)
             elif template in self.site_config.railway_track_templates:
                 self._replace_rt_template_files(tpl)
+            elif template in self.site_config.quote_templates:
+                if tpl.has("1"):
+                    icon = tpl.get("1")
+                    old_label = HTML_COMMENT.sub("", str(icon.value)).strip()
+                    if self._replace_icon_param(icon):
+                        tpl.name = self.site_config.quote_template
+                        if not tpl.has("alt"):
+                            tpl.add("alt", old_label)
+            elif template in self.site_config.overlay_templates:
+                if not tpl.has("txt"):
+                    for param in tpl.params:
+                        if Parameter.can_hide_key(param.name):
+                            self._replace_icon_param(param)
             else:
                 self._replace_bs_template_files(tpl, template)
 
@@ -368,25 +399,33 @@ class BSiconsReplacer(MultipleSitesBot, ExistingPageBot):
                     prefix = icon_prefix.strip()
                 else:
                     prefix = ""
-                param_value = HTML_COMMENT.sub("", str(param.value)).strip()
-                try:
-                    current_icon = BSiconPage(
-                        self.current_page.site, name=prefix + param_value
-                    )
-                    current_icon.title()
-                except (pywikibot.exceptions.Error, ValueError):
-                    continue
-                new_icon = self.opt.bsicons_map.get(current_icon, None)
-                if not new_icon:
-                    continue
-                # The replacement must have the same prefix.
-                if new_icon.name[: len(prefix)] == prefix:
-                    param.value = str(param.value).replace(
-                        param_value, new_icon.name[len(prefix) :]  # noqa: E203
-                    )
+                self._replace_icon_param(param, prefix)
+
+    def _replace_icon_param(self, param: Parameter, prefix: str = "") -> bool:
+        param_value = HTML_COMMENT.sub("", str(param.value)).strip()
+        if not param_value:
+            return False
+        try:
+            current_icon = BSiconPage(
+                self.current_page.site, name=prefix + param_value
+            )
+            current_icon.title()
+        except (pywikibot.exceptions.Error, ValueError):
+            return False
+        new_icon = self.opt.bsicons_map.get(current_icon)
+        if not new_icon or not new_icon.name.startswith(prefix):
+            return False
+        # Change the literal icon ID, not text inside comments or markup.
+        for node in param.value.filter_text(recursive=False):
+            if node.value.strip() == param_value:
+                name = new_icon.name[len(prefix) :]  # noqa: E203
+                if name != param_value:
+                    node.value = node.value.replace(param_value, name, 1)
                     self.current_page.replacements.add(
                         Replacement(current_icon, new_icon)
                     )
+                    return True
+        return False
 
 
 def transcluded_add_generator(
